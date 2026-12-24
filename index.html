@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>When will my drive be full?</title>
+<style>
+  :root { color-scheme: light dark; --page:#f2f4f8; --card:#fcfcfb; --ink:#222; --muted:#5f6368; --line:#dcdcd8; --series:#2a78d6; --button:#1f63b5 }
+  @media (prefers-color-scheme: dark) { :root { --page:#111; --card:#1a1a19; --ink:#eee; --muted:#aaa; --line:#3a3a37; --series:#3987e5; --button:#2a70c4 } }
+  * { box-sizing: border-box }
+  body { font-family: system-ui, Arial, sans-serif; background: var(--page); color: var(--ink); margin: 0; padding: 24px 12px }
+  main { max-width: 640px; margin: auto }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin-bottom: 14px }
+  h1 { font-size: 24px; margin: 0 0 4px } h2 { font-size: 16px; margin: 0 0 12px }
+  p { margin: 6px 0 } .muted { color: var(--muted); font-size: 14px }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; flex: 1 1 140px }
+  input, select, button { font: inherit; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink) }
+  button { cursor: pointer } button.main { background: var(--button); border-color: var(--button); color: #fff; font-weight: 600 }
+  #headline { font-size: 26px; font-weight: 700; margin: 0 0 6px }
+  meter { width: 100%; height: 18px }
+  svg { width: 100%; height: auto; display: block } svg text { fill: var(--muted); font-size: 12px }
+  table { width: 100%; border-collapse: collapse; font-size: 14px } td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line) }
+  #error { color: #d03b3b; min-height: 1.2em }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <h1>When will my drive be full?</h1>
+    <p class="muted">Note how much space is used now and then. This predicts when you will run out. Your data stays in this browser.</p>
+  </section>
+
+  <section>
+    <h2>Add a reading</h2>
+    <form id="form" novalidate>
+      <div class="row">
+        <label>Drive name<input id="drive" list="drives" value="My drive" maxlength="40"><datalist id="drives"></datalist></label>
+        <label>Drive size (GB)<input id="capacity" inputmode="decimal" placeholder="e.g. 476"></label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label>Used space (GB)<input id="used" inputmode="decimal" placeholder="e.g. 310.5"></label>
+        <label>Date<input id="date" type="date"></label>
+        <button class="main">Save reading</button>
+      </div>
+      <p id="error" role="alert"></p>
+    </form>
+    <p class="muted">On Windows: open This PC, right-click the drive, choose Properties.</p>
+  </section>
+
+  <section id="result" hidden>
+    <label style="margin-bottom:14px">Show drive<select id="show"></select></label>
+    <p id="headline" aria-live="polite"></p>
+    <p id="detail"></p>
+    <meter id="meter" min="0" max="100" high="80" low="60" optimum="0"></meter>
+    <p id="numbers" class="muted"></p>
+    <div id="plan">
+      <p><label>I want this drive to last (months)<input id="months" type="number" min="1" max="60" value="6"></label></p>
+      <p id="advice"></p>
+    </div>
+  </section>
+
+  <section id="history" hidden>
+    <h2>History</h2>
+    <svg id="chart" viewBox="0 0 600 220" role="img" aria-label="Used space over time; values are in the table below"></svg>
+    <table><thead><tr><th>Date</th><th>Used (GB)</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Backup</h2>
+    <div class="row">
+      <button id="export" type="button">Download CSV</button>
+      <label>Restore from CSV<input id="import" type="file" accept=".csv,text/csv"></label>
+    </div>
+  </section>
+</main>
+
+<script src="forecast.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const KEY = 'drive-forecast-v1';
+const { forecast, gbToFree, parseGB, isDate } = Forecast;
+const gb = n => (Math.round(n * 100) / 100).toLocaleString('en') + ' GB';
+const today = () => { const d = new Date(); return new Date(d - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+const find = name => drives.find(d => d.name === name);
+let drives = [], current = null;
+try { drives = JSON.parse(localStorage.getItem(KEY)) || []; } catch {}
+current = drives[0]?.name ?? null;
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(drives)); }
+  catch { $('error').textContent = 'This browser cannot save data. Use Download CSV.'; }
+}
+
+function upsert(name, capacity, date, used) {
+  let d = find(name);
+  if (!d) drives.push(d = { name, capacity, readings: [] });
+  d.capacity = capacity;
+  d.readings = d.readings.filter(r => r.date !== date).concat({ date, used })
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// Returns an error message, or '' when the values are good.
+function problem(name, capacity, date, used) {
+  if (!name) return 'Enter a drive name.';
+  if (!capacity) return 'Drive size must be a number above 0.';
+  if (used === null) return 'Used space must be a number, such as 310.5.';
+  if (used > capacity) return 'Used space cannot be more than the drive size.';
+  if (!isDate(date)) return 'Choose a valid date.';
+  if (date > today()) return 'The date cannot be in the future.';
+  return '';
+}
+
+$('form').addEventListener('submit', e => {
+  e.preventDefault();
+  const name = $('drive').value.trim(), capacity = parseGB($('capacity').value),
+        used = parseGB($('used').value), date = $('date').value;
+  const d = find(name);
+  let message = problem(name, capacity, date, used);
+  if (!message && d && d.readings.some(r => r.used > capacity)) message = 'An older reading is larger than this drive size.';
+  $('error').textContent = message;
+  if (message) return;
+  upsert(name, capacity, date, used);
+  current = name;
+  $('used').value = '';
+  save(); render();
+});
+
+function el(tag, attrs, text) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  if (text) n.textContent = text;
+  return n;
+}
+
+function chart(d, f) {
+  const svg = $('chart'); svg.replaceChildren();
+  const t = s => Date.parse(s + 'T00:00:00Z');
+  const first = t(d.readings[0].date), last = d.readings.at(-1);
+  // Look ahead no further than one year past the latest reading.
+  const ahead = f.fullDate ? Math.min(t(f.fullDate), t(last.date) + 365 * 86400000) : t(last.date);
+  const end = Math.max(ahead, first + 86400000);
+  const x = v => 50 + (v - first) / (end - first) * 535;
+  const y = v => 190 - v / d.capacity * 170;
+  for (const v of [0, d.capacity / 2, d.capacity]) {
+    svg.append(el('line', { x1: 50, x2: 585, y1: y(v), y2: y(v), stroke: 'var(--line)' }),
+               el('text', { x: 44, y: y(v) + 4, 'text-anchor': 'end' }, String(Math.round(v))));
+  }
+  svg.append(el('text', { x: 585, y: y(d.capacity) - 6, 'text-anchor': 'end' }, 'Drive size (GB)'),
+             el('text', { x: 50, y: 210 }, d.readings[0].date),
+             el('text', { x: 585, y: 210, 'text-anchor': 'end' }, new Date(end).toISOString().slice(0, 10)));
+  svg.append(el('polyline', { fill: 'none', stroke: 'var(--series)', 'stroke-width': 2,
+    points: d.readings.map(r => `${x(t(r.date))},${y(r.used)}`).join(' ') }));
+  if (ahead > t(last.date)) {
+    const days = (ahead - t(last.date)) / 86400000;
+    svg.append(el('line', { x1: x(t(last.date)), y1: y(last.used), x2: x(ahead),
+      y2: y(Math.min(d.capacity, last.used + f.perDay * days)),
+      stroke: 'var(--series)', 'stroke-width': 2, 'stroke-dasharray': '6 5' }));
+  }
+  for (const r of d.readings) {
+    const dot = el('circle', { cx: x(t(r.date)), cy: y(r.used), r: 5, fill: 'var(--series)', stroke: 'var(--card)', 'stroke-width': 2 });
+    dot.append(el('title', {}, `${r.date}: ${gb(r.used)}`));
+    svg.append(dot);
+  }
+}
+
+function render() {
+  if (current && !find(current)) current = null;
+  current ??= drives[0]?.name ?? null;
+  $('drives').replaceChildren(...drives.map(d => new Option(d.name, d.name)));
+  $('show').replaceChildren(...drives.map(d => new Option(d.name, d.name, false, d.name === current)));
+  const d = find(current);
+  $('result').hidden = $('history').hidden = !d;
+  if (!d) return;
+  $('drive').value = d.name; $('capacity').value = d.capacity;
+
+  const f = forecast(d.readings, d.capacity);
+  const when = f.fullDate ? `Full around ${f.fullDate}` : 'Will not fill for over 10 years';
+  $('headline').textContent = {
+    full: '🔴 This drive is full', urgent: `🔴 ${when}`, soon: `🟠 ${when}`, ok: `🟢 ${when}`,
+    stable: '🟢 Not growing', 'need-more': 'Add one more reading on another day'
+  }[f.status];
+  $('detail').textContent =
+    f.status === 'need-more' ? 'A prediction needs two readings on different dates. Try again in a week.' :
+    f.perDay > 0.001 && f.status !== 'full'
+      ? `About ${f.daysLeft} days left after your latest reading, growing ${gb(f.perDay * 7)} per week.` +
+        (f.rough ? ' This is a rough estimate; more readings will improve it.' : '')
+      : '';
+  $('meter').value = f.percent;
+  $('numbers').textContent = `${gb(f.used)} used, ${gb(f.free)} free (${f.percent.toFixed(1)}% full).` +
+    (f.change === null ? '' : ` Since the reading before: ${f.change >= 0 ? '+' : ''}${gb(f.change)}.`);
+
+  $('plan').hidden = !(f.perDay > 0.001);
+  const months = Math.min(60, Math.max(1, Number($('months').value) || 6));
+  const need = gbToFree(f, months);
+  $('advice').textContent = need === 0 ? `You have enough space for ${months} months.`
+    : need > f.used ? `Clearing files is not enough for ${months} months. You need a larger or second drive.`
+    : `Free or move ${gb(need)} to last ${months} months. Check Downloads, videos and the Recycle Bin first.`;
+
+  chart(d, f);
+  $('rows').replaceChildren(...[...d.readings].reverse().map(r => {
+    const tr = document.createElement('tr');
+    for (const v of [r.date, r.used]) tr.insertCell().textContent = v;
+    const b = document.createElement('button');
+    b.textContent = 'Delete';
+    b.onclick = () => {
+      if (!confirm(`Delete the reading from ${r.date}?`)) return;
+      d.readings = d.readings.filter(x => x !== r);
+      if (!d.readings.length) drives = drives.filter(x => x !== d);
+      save(); render();
+    };
+    tr.insertCell().append(b);
+    return tr;
+  }));
+}
+
+$('show').onchange = e => { current = e.target.value; render(); };
+$('months').oninput = render;
+
+$('export').onclick = () => {
+  const q = s => '"' + s.replace(/"/g, '""') + '"';
+  // Stop spreadsheet programs from running a drive name as a formula.
+  const safe = s => /^[=+\-@']/.test(s) ? "'" + s : s;
+  const lines = ['drive,capacity_gb,date,used_gb'];
+  for (const d of drives) for (const r of d.readings) lines.push([q(safe(d.name)), d.capacity, r.date, r.used].join(','));
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\n')], { type: 'text/csv' }));
+  a.download = 'drive-readings.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+
+$('import').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  let added = 0, skipped = 0;
+  for (const line of (await file.text()).split(/\r?\n/).slice(1)) {
+    if (!line.trim()) continue;
+    const m = line.match(/^(?:"((?:[^"]|"")*)"|([^,]*)),([^,]*),([^,]*),([^,]*)$/);
+    const name = m && (m[1]?.replace(/""/g, '"') ?? m[2]).replace(/^'(?=[=+\-@'])/, '').trim();
+    const capacity = m && parseGB(m[3]), used = m && parseGB(m[5]);
+    if (!m || problem(name, capacity, m[4], used) || find(name)?.readings.some(r => r.used > capacity)) { skipped++; continue; }
+    upsert(name, capacity, m[4], used); added++;
+  }
+  e.target.value = '';
+  $('error').textContent = `Restored ${added} readings` + (skipped ? `, skipped ${skipped} bad lines.` : '.');
+  save(); render();
+};
+
+$('date').value = today();
+$('date').max = today();
+render();
+</script>
+</body>
+</html>
