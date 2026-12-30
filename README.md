@@ -27,3 +27,6 @@ an estimate: large downloads or installs will change it.
 
 ## License
 MIT
+
+## Contribute
+Ideas and fixes are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md).
